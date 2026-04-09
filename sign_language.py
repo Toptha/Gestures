@@ -17,6 +17,14 @@ import threading
 import urllib.request
 import customtkinter as ctk
 from PIL import Image, ImageTk
+import json
+import numpy as np
+
+try:
+    from tensorflow.keras.models import load_model
+    HAS_TF = True
+except ImportError:
+    HAS_TF = False
 
 # Set UI Theme
 ctk.set_appearance_mode("Dark")
@@ -73,6 +81,21 @@ class SignLanguageApp(ctk.CTk):
         self.p_time = 0
         self.last_timestamp_ms = 0
         
+        # Sequence Tracking for AI Inference
+        self.sequence_buffer = []
+        self.current_sentence = []
+        
+        # Load Model
+        if HAS_TF and os.path.exists("action_model.h5") and os.path.exists("label_map.json"):
+            self.model = load_model("action_model.h5")
+            with open("label_map.json", "r") as f:
+                self.label_map = json.load(f)
+            self.actions = {v: k for k, v in self.label_map.items()}
+            print(f"Loaded AI Model covering parameters: {list(self.actions.values())}")
+        else:
+            self.model = None
+            self.actions = {}
+        
         self.build_ui()
         self.init_camera_and_ai()
         self.update_video()
@@ -116,7 +139,7 @@ class SignLanguageApp(ctk.CTk):
         
         def result_callback(result, output_image, timestamp_ms):
             if result.hand_landmarks:
-                self.latest_hand_landmarks = result.hand_landmarks[0]
+                self.latest_hand_landmarks = result.hand_landmarks  # Store full list to pass to feature extractor!
             else:
                 self.latest_hand_landmarks = None
 
@@ -138,9 +161,17 @@ class SignLanguageApp(ctk.CTk):
         else:
             self.status_label.configure(text="Status: Tracking Active", text_color="green")
 
-    def extract_features(self, lm_list):
-        # Placeholder for extracting vector distances to pass into a Neural Network later.
-        pass
+    def extract_features(self, hand_landmarks_list):
+        out = np.zeros(126) # 21 * 3 * 2
+        if len(hand_landmarks_list) > 0:
+            base_x, base_y, base_z = hand_landmarks_list[0][0].x, hand_landmarks_list[0][0].y, hand_landmarks_list[0][0].z
+            h1 = np.array([[lm.x - base_x, lm.y - base_y, lm.z - base_z] for lm in hand_landmarks_list[0]]).flatten()
+            out[:len(h1)] = h1
+        if len(hand_landmarks_list) > 1:
+            base_x, base_y, base_z = hand_landmarks_list[1][0].x, hand_landmarks_list[1][0].y, hand_landmarks_list[1][0].z
+            h2 = np.array([[lm.x - base_x, lm.y - base_y, lm.z - base_z] for lm in hand_landmarks_list[1]]).flatten()
+            out[63:63+len(h2)] = h2
+        return out
 
     def update_video(self):
         success, raw_img = self.cap.read()
@@ -159,30 +190,52 @@ class SignLanguageApp(ctk.CTk):
             self.detector.detect_async(mp_image, current_timestamp_ms)
             
             detected_sign = "---"
+            confidence = 0.0
             
-            if self.latest_hand_landmarks is not None:
-                lm_list = []
-                for id, lm in enumerate(self.latest_hand_landmarks):
-                    cx, cy = int(lm.x * w), int(lm.y * h)
-                    lm_list.append((id, cx, cy))
-                    cv2.circle(img_rgb_frame, (cx, cy), 4, (255, 0, 0), cv2.FILLED)
-                
-                connections = [
-                    (0, 1), (1, 2), (2, 3), (3, 4),           
-                    (0, 5), (5, 6), (6, 7), (7, 8),           
-                    (5, 9), (9, 10), (10, 11), (11, 12),      
-                    (9, 13), (13, 14), (14, 15), (15, 16),    
-                    (13, 17), (17, 18), (18, 19), (19, 20),   
-                    (0, 17)                                   
-                ]
-                for start_idx, end_idx in connections:
-                    pt1 = (lm_list[start_idx][1], lm_list[start_idx][2])
-                    pt2 = (lm_list[end_idx][1], lm_list[end_idx][2])
-                    cv2.line(img_rgb_frame, pt1, pt2, (255, 0, 0), 2)
+            current_landmarks = self.latest_hand_landmarks
+            if current_landmarks is not None:
+                # Update Buffer
+                try:
+                    lm_array = self.extract_features(current_landmarks)
+                    self.sequence_buffer.append(lm_array)
+                    self.sequence_buffer = self.sequence_buffer[-30:] # Keep last 30 frames
                     
-                # TODO: Implement classifier here using lm_list
-                # sign = clf.predict(lm_list)
-                # detected_sign = sign
+                    # Perform AI Inference
+                    if len(self.sequence_buffer) == 30 and self.model is not None:
+                        res = self.model.predict(np.expand_dims(self.sequence_buffer, axis=0), verbose=0)[0]
+                        predicted_idx = int(np.argmax(res))
+                        confidence = float(res[predicted_idx])
+                        
+                        if confidence > 0.6: # Threshold lowered slightly since it's an infant model
+                            detected_sign = self.actions.get(predicted_idx, "---")
+                    
+                    lm_list = []
+                    if len(current_landmarks) > 0 and current_landmarks[0] is not None:
+                        for id, lm in enumerate(current_landmarks[0]):
+                            cx, cy = int(lm.x * w), int(lm.y * h)
+                            lm_list.append((id, cx, cy))
+                            cv2.circle(img_rgb_frame, (cx, cy), 4, (255, 0, 0), cv2.FILLED)
+                        
+                        connections = [
+                            (0, 1), (1, 2), (2, 3), (3, 4),           
+                            (0, 5), (5, 6), (6, 7), (7, 8),           
+                            (5, 9), (9, 10), (10, 11), (11, 12),      
+                            (9, 13), (13, 14), (14, 15), (15, 16),    
+                            (13, 17), (17, 18), (18, 19), (19, 20),   
+                            (0, 17)                                   
+                        ]
+                        for start_idx, end_idx in connections:
+                            pt1 = (lm_list[start_idx][1], lm_list[start_idx][2])
+                            pt2 = (lm_list[end_idx][1], lm_list[end_idx][2])
+                            cv2.line(img_rgb_frame, pt1, pt2, (255, 0, 0), 2)
+                except Exception as e:
+                    print(f"Tracking error caught safely: {e}")
+
+            # Draw AI info
+            if self.model is None:
+                detected_sign = "Model Unloaded/Missing"
+            else:
+                cv2.putText(img_rgb_frame, f'Conf: {int(confidence*100)}%', (20, 120), cv2.FONT_HERSHEY_PLAIN, 1.5, (0, 255, 255), 2)
 
             self.translation_display.configure(text=f"Sign: {detected_sign}")
             
